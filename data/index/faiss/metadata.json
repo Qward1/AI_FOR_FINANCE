@@ -1,0 +1,6 @@
+{
+  "index_name": "knowledge",
+  "saved_at": "2025-11-01T13:48:43.702750Z",
+  "model": "text-embedding-3-small",
+  "base_url": "https://ai-for-finance-hack.up.railway.app/"
+}

@@ -23,6 +23,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 from langchain_core.documents import Document
 from langchain_community.vectorstores import FAISS
 
+from pathlib import Path
+from dotenv import load_dotenv
+load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+
 # Импорты с запасом (возможен запуск как пакета "src", так и из корня)
 try:
     from src.embeddings import (
@@ -267,7 +271,7 @@ if __name__ == "__main__":
     # Мини-демо: ожидается, что индекс уже собран и сохранён в data/index/faiss
     try:
         r = load_retriever()
-        chunks, ctx = r.retrieve_for_question("Как часто выплачивается купон по облигации?", top_k=5)
+        chunks, ctx = r.retrieve_for_question("Как действовать при оспаривании незаконной продажи долга с учетом установленных сроков ответа на претензии?", top_k=5)
         print(f"Найдено чанков: {len(chunks)}")
         print("--- Контекст ---")
         print(ctx)
