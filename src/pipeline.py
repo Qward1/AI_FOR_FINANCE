@@ -1,5 +1,7 @@
 # src/pipeline.py
 # -*- coding: utf-8 -*-
+
+
 """
 Сборный конвейер RAG:
 - читает базу знаний и вопросы,
@@ -23,6 +25,11 @@ from __future__ import annotations
 import os
 from typing import Dict, List, Optional, Tuple
 
+
+import asyncio
+from src.generator import generate_answers_async_for_questions
+
+
 import pandas as pd
 from tqdm import tqdm
 
@@ -44,6 +51,9 @@ except Exception:  # pragma: no cover
 
 # LangGraph
 from langgraph.graph import StateGraph, END
+from src.selector import AnswerSelector
+
+# selector = AnswerSelector(use_llm_judge=False)
 
 
 # ------------------------------ Пути по умолчанию ------------------------------ #
@@ -230,41 +240,77 @@ def run_pipeline(
         questions_df = emb.embed_questions_df(questions_df, embedder=embedder)
 
     # --- 5) Прогон по всем вопросам ---
-    rows: List[Dict] = []
-    for _, row in tqdm(questions_df.iterrows(), total=len(questions_df), desc="Answering"):
-        qid = str(row["question_id"])
+    
+    print("[INFO] Извлечение контекста для вопросов...")
+    questions_contexts = []
+    for _, row in tqdm(questions_df.iterrows(), total=len(questions_df), desc="Preparing contexts"):
         qtext = str(row["question"])
+        # Получаем релевантные чанки для вопроса
+        chunks, context = retr.retrieve_for_question(
+        qtext,
+        top_k=retrieval_cfg.get("top_k", 5),
+        mmr=retrieval_cfg.get("mmr", True),
+        )   
+        questions_contexts.append((qtext, chunks))
 
-        state = {"question": qtext}
-        if retrieval_cfg.get("use_question_embeddings", True) and isinstance(row.get("embedding"), list):
-            state["query_embedding"] = row["embedding"]
 
-        try:
-            result = app.invoke(state)  # {'retrieved_chunks', 'context', 'candidates', 'selected', 'answer', ...}
-            answer_text = result.get("answer") or result.get("selected", {}).get("answer")
-            if not answer_text:
-                answer_text = "Недостаточно данных в базе знаний для точного ответа."
-            retrieved = result.get("retrieved_chunks", []) or []
-            context_ids = ";".join([str(ch.get("chunk_id")) for ch in retrieved if ch.get("chunk_id")])
+    print("[INFO] Асинхронная генерация ответов LLM...")
+    async def generate_all():
+        return await generate_answers_async_for_questions(
+            llm_client=llm,
+            questions_contexts=questions_contexts,
+            n=generation_cfg.get("n", 3),
+        )
 
-            out_row = {"ID вопроса": qid, "Ответ": answer_text}
-            if include_debug:
-                out_row.update(
-                    {
-                        "context_ids": context_ids,
-                        "final_score": result.get("selected", {}).get("final_score"),
-                    }
-                )
-            rows.append(out_row)
-        except Exception:
-            rows.append(
-                {
-                    "ID вопроса": qid,
-                    "Ответ": "Недостаточно данных в базе знаний для точного ответа.",
-                }
-            )
+    answers_list = asyncio.run(generate_all())
+
+    print("[INFO] Формирование финальных ответов без селектора...")
+
+    rows = []
+    for (qid, row), candidates in zip(questions_df.iterrows(), answers_list):
+        # Просто берём первый ответ (или объединяем все, если хочешь)
+        if candidates and isinstance(candidates, list):
+            answer_text = candidates[0].strip()
+        else:
+            answer_text = "Недостаточно данных в базе знаний для точного ответа."
+
+        rows.append({
+            "ID вопроса": row["question_id"],
+            "Ответ": answer_text,
+        })
 
     answers_df = pd.DataFrame(rows)
+
+    # rows = []
+    # for (qid, row), candidates in zip(questions_df.iterrows(), answers_list):
+    #     question_text = row["question"]
+    #     chunks, context = retr.retrieve_for_question(
+    #         question_text,
+    #         top_k=retrieval_cfg.get("top_k", 5),
+    #         mmr=retrieval_cfg.get("mmr", True),
+    #     )
+
+    #     try:
+    #         # Оценка всех кандидатов и выбор лучшего
+    #         result = selector.pick_best(
+    #             question=question_text,
+    #             context=context,
+    #             candidates=candidates,
+    #         )
+    #         answer_text = result["answer"]
+    #         final_score = result.get("final_score", 0.0)
+    #     except Exception as e:
+    #         print(f"[WARN] Ошибка при выборе ответа: {e}")
+    #         answer_text = "Недостаточно данных в базе знаний для точного ответа."
+    #         final_score = 0.0
+
+    #     rows.append({
+    #         "ID вопроса": row["question_id"],
+    #         "Ответ": answer_text,
+    #         "Оценка": final_score,
+    #     })
+
+    # answers_df = pd.DataFrame(rows)
 
     # --- 6) Сохранение результата ---
     _ensure_dir(paths["answers_csv"])

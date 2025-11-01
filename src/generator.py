@@ -1,43 +1,27 @@
 # src/generator.py
 # -*- coding: utf-8 -*-
 """
-Генерация ответов LLM на основе переданного контекста.
+Генерация ответов LLM (синхронно и асинхронно) на основе переданного контекста.
 
-Что делает:
-- Инициализирует OpenAI-клиент из .env (base_url, LLM_API_KEY, LLM_MODEL).
-- Формирует качественный системный промт для банковского ассистента.
-- Собирает сообщения (system + user) с явной разметкой контекста.
-- Генерирует n кандидатов ответов (обычно с разными температурамии для разнообразия).
-- Возвращает список строк без воды и служебных префиксов.
-
-Интерфейс:
-- LLMClient(...).generate_candidates(question, context, n=3, temperatures=(0.2,0.3,0.5))
-- build_generator_node(llm_client, ...) — узел для langgraph (опционально)
-
-Зависимости:
-- openai==2.6.1  (используем как просили в задании)
-- (опционально для пайплайна) langgraph==1.0.1
+Функционал:
+- Сбор сообщений system + user с контекстом.
+- Поддержка параллельной генерации через asyncio (AsyncOpenAI).
+- Разнообразие ответов с разными температурами.
+- Автоматическая очистка и обработка текста.
 """
 
 from __future__ import annotations
-
 import os
 import textwrap
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
+import asyncio
+from typing import Dict, List, Optional, Sequence, Union
 
-from openai import OpenAI
+from openai import OpenAI, AsyncOpenAI
 
-# Пытаемся подтянуть очистку текста из модуля предобработки (без жёсткой зависимости от пакета)
 try:
     from src.text_preprocess import clean_for_embedding, normalize_text
-except Exception:  # pragma: no cover
+except Exception:
     from text_preprocess import clean_for_embedding, normalize_text
-
-
-__all__ = [
-    "LLMClient",
-    "build_generator_node",
-]
 
 
 # ===================== Вспомогательные утилиты ===================== #
@@ -51,7 +35,6 @@ def _clip_chars(s: str, max_chars: Optional[int]) -> str:
     if not s or not max_chars or len(s) <= max_chars:
         return s or ""
     cut = s[:max_chars]
-    # аккуратно обрежем по границе слова/абзаца
     last = max(cut.rfind("\n"), cut.rfind(" "))
     return cut[: last if last > 0 else len(cut)]
 
@@ -60,13 +43,6 @@ def _maybe_join_context(
     context: Union[str, Sequence[str], Sequence[Dict]],
     max_chars: Optional[int] = None,
 ) -> str:
-    """
-    Принимает контекст:
-      - готовая строка
-      - список строк
-      - список чанков-словарей (поддержка retriever.py)
-    Возвращает единую строку с нумерацией фрагментов.
-    """
     if isinstance(context, str):
         ctx = context
     else:
@@ -88,37 +64,29 @@ def _maybe_join_context(
 
 
 def _strip_boilerplate(answer: str) -> str:
-    """
-    Чистим частые шаблоны, которые не нужны в финальном ответе.
-    """
     s = answer.strip()
-    # уберём возможные префиксы, если модель их добавит
     for pref in ("Ответ:", "Решение:", "Итог:", "Вывод:"):
         if s.lower().startswith(pref.lower()):
             s = s[len(pref):].strip()
-    # схлопнём лишние пустые строки
-    s = "\n".join([line.rstrip() for line in s.splitlines()]).strip()
-    return s
+    return "\n".join([line.rstrip() for line in s.splitlines()]).strip()
 
 
 # ===================== Класс клиента LLM ===================== #
 
 class LLMClient:
     """
-    Простая обёртка над OpenAI Chat Completions API.
+    Обертка над OpenAI Chat Completions API (sync + async).
     """
 
-    DEFAULT_SYSTEM_PROMPT = textwrap.dedent(
-        """
-        Ты — AI‑ассистент банка. Отвечай строго на основе переданного контекста из базы знаний.
+    DEFAULT_SYSTEM_PROMPT = textwrap.dedent("""
+        Ты — AI-ассистент банка. Отвечай строго на основе переданного контекста из базы знаний.
         Если информации недостаточно для точного ответа, напиши: «Недостаточно данных в базе знаний для точного ответа.»
         Правила:
         1) Не придумывай фактов и не ссылайся на внешние источники.
-        2) Пиши по‑русски, кратко и ясно (3–6 предложений), без «воды» и без служебных оговорок вроде «согласно контексту».
+        2) Пиши по-русски, кратко и ясно (3–6 предложений), без «воды».
         3) Если контекст содержит конкретные условия/сроки/формулы — укажи их.
-        4) Не цитируй заголовки с «##» и не перечисляй фрагменты контекста — выдай единый связный ответ.
-        """
-    ).strip()
+        4) Не цитируй заголовки и не перечисляй пункты — выдай связный ответ.
+    """).strip()
 
     def __init__(
         self,
@@ -128,10 +96,6 @@ class LLMClient:
         timeout: Optional[float] = None,
         max_context_chars: int = 8000,
     ) -> None:
-        """
-        Если параметры не переданы — читаем из окружения:
-          BASE_URL, LLM_API_KEY, LLM_MODEL
-        """
         self.base_url = base_url or _read_env("BASE_URL")
         self.api_key = api_key or _read_env("LLM_API_KEY")
         self.model = model or _read_env("LLM_MODEL")
@@ -140,6 +104,7 @@ class LLMClient:
             raise RuntimeError("Не заданы LLM_API_KEY / LLM_MODEL в окружении (.env).")
 
         self.client = OpenAI(base_url=self.base_url, api_key=self.api_key, timeout=timeout)
+        self.async_client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key, timeout=timeout)
         self.max_context_chars = max_context_chars
 
     # --------- Сборка сообщений --------- #
@@ -151,16 +116,11 @@ class LLMClient:
         system_prompt: Optional[str] = None,
         extra_instructions: Optional[str] = None,
     ) -> List[Dict[str, str]]:
-        """
-        Формирует список сообщений для chat.completions.create.
-        """
         sys = (system_prompt or self.DEFAULT_SYSTEM_PROMPT).strip()
-
         ctx = _maybe_join_context(context, max_chars=self.max_context_chars)
         q = clean_for_embedding(question)
-        # Лёгкая страховка: если контекст пуст — модель должна честно признать недостаточность данных
-        user = textwrap.dedent(
-            f"""
+
+        user = textwrap.dedent(f"""
             Вопрос:
             {q}
 
@@ -171,36 +131,19 @@ class LLMClient:
 
             Инструкция по формату:
             • Дай один законченный ответ для клиента банка, 3–6 предложений.
-            • Если контекст не содержит достаточной информации — напиши фразу про недостаточность данных и коротко уточни, какие сведения нужны.
-            """
-        ).strip()
+            • Если контекст не содержит достаточной информации — напиши фразу про недостаточность данных.
+        """).strip()
 
         if extra_instructions:
             user += "\n\nДополнительные указания:\n" + extra_instructions.strip()
 
-        return [
-            {"role": "system", "content": sys},
-            {"role": "user", "content": user},
-        ]
+        return [{"role": "system", "content": sys}, {"role": "user", "content": user}]
 
-    # --------- Вызов модели --------- #
+    # --------- Синхронная генерация --------- #
 
-    def _call_chat(
-        self,
-        messages: List[Dict[str, str]],
-        temperature: float = 0.2,
-        max_tokens: int = 350,
-        n: int = 1,
-    ) -> List[str]:
-        """
-        Один вызов Chat Completions. Возвращает список текстов (n штук).
-        """
+    def _call_chat(self, messages: List[Dict[str, str]], temperature: float = 0.2, max_tokens: int = 350, n: int = 1) -> List[str]:
         resp = self.client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=float(temperature),
-            max_tokens=int(max_tokens),
-            n=int(n),
+            model=self.model, messages=messages, temperature=temperature, max_tokens=max_tokens, n=n
         )
         answers: List[str] = []
         for ch in resp.choices:
@@ -209,8 +152,6 @@ class LLMClient:
                 answers.append(_strip_boilerplate(txt))
         return answers
 
-    # --------- Публичный метод генерации кандидатов --------- #
-
     def generate_candidates(
         self,
         question: str,
@@ -218,44 +159,77 @@ class LLMClient:
         n: int = 3,
         temperatures: Sequence[float] = (0.2, 0.3, 0.5),
         max_tokens: int = 350,
-        system_prompt: Optional[str] = None,
-        extra_instructions: Optional[str] = None,
     ) -> List[str]:
-        """
-        Генерирует n кандидатов ответа. Для разнообразия используем разные температуры.
-        Если длина temperatures меньше n — последнюю температуру повторяем.
-        """
         if n <= 0:
             return []
-
-        temps: List[float] = list(temperatures) if temperatures else [0.2]
+        temps = list(temperatures)
         while len(temps) < n:
             temps.append(temps[-1])
-
-        messages = self._build_messages(
-            question=question,
-            context=context,
-            system_prompt=system_prompt,
-            extra_instructions=extra_instructions,
-        )
-
-        # Вариант 1: можно было бы вызвать n за один раз (n=n),
-        # но для управляемого разнообразия делаем последовательные вызовы с разными температурами.
+        messages = self._build_messages(question, context)
         results: List[str] = []
         for i in range(n):
-            t = float(temps[i])
-            answers = self._call_chat(messages, temperature=t, max_tokens=max_tokens, n=1)
-            if not answers:
-                continue
-            results.append(answers[0])
-
-        # На случай, если API вернул пусто — дадим безопасный ответ
+            answers = self._call_chat(messages, temperature=float(temps[i]), max_tokens=max_tokens, n=1)
+            if answers:
+                results.append(answers[0])
         if not results:
             results = ["Недостаточно данных в базе знаний для точного ответа."]
         return results
 
+    # --------- Асинхронная генерация --------- #
 
-# ===================== Узел для LangGraph (опционально) ===================== #
+    async def async_generate_candidates(
+        self,
+        question: str,
+        context: Union[str, Sequence[str], Sequence[Dict]],
+        n: int = 3,
+        temperatures: Sequence[float] = (0.2, 0.3, 0.5),
+        max_tokens: int = 350,
+    ) -> List[str]:
+        """
+        Асинхронная версия: все запросы к LLM идут параллельно.
+        """
+        messages = self._build_messages(question, context)
+        temps = list(temperatures)
+        while len(temps) < n:
+            temps.append(temps[-1])
+
+        async def one_call(temp: float) -> str:
+            try:
+                resp = await self.async_client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=float(temp),
+                    max_tokens=max_tokens,
+                )
+                txt = (resp.choices[0].message.content or "").strip()
+                return _strip_boilerplate(txt)
+            except Exception as e:
+                return f"[Ошибка генерации: {e}]"
+
+        tasks = [one_call(t) for t in temps[:n]]
+        results = await asyncio.gather(*tasks)
+        answers = [r for r in results if isinstance(r, str) and r.strip()]
+        return answers or ["Недостаточно данных в базе знаний для точного ответа."]
+
+
+# ===================== Асинхронная пакетная генерация ===================== #
+
+async def generate_answers_async_for_questions(
+    llm_client: LLMClient,
+    questions_contexts: List[tuple[str, str]],
+    n: int = 3,
+) -> List[List[str]]:
+    """
+    Принимает список (вопрос, контекст) и возвращает список списков кандидатов.
+    Все запросы выполняются параллельно.
+    """
+    async def one(q, ctx):
+        return await llm_client.async_generate_candidates(q, ctx, n=n)
+    tasks = [one(q, ctx) for q, ctx in questions_contexts]
+    return await asyncio.gather(*tasks)
+
+
+# ===================== Узел для LangGraph ===================== #
 
 def build_generator_node(
     llm_client: LLMClient,
@@ -267,23 +241,31 @@ def build_generator_node(
     max_tokens: int = 350,
 ) -> callable:
     """
-    Узел для включения в граф пайплайна (langgraph):
-    Ожидает в состоянии:
-      - state[question_key]: str
-      - state[context_key]: str | list[str] | list[dict]
+    Узел для интеграции LLMClient в LangGraph пайплайн.
+    Ожидает в state:
+        - state[question_key]: str
+        - state[context_key]: str | list[str] | list[dict]
     Возвращает:
-      - state[out_key]: list[str] — кандидаты ответов
+        - state[out_key]: list[str] (кандидаты ответов)
     """
+
     def node(state: Dict) -> Dict:
         question = state.get(question_key, "")
         context = state.get(context_key, "")
-        candidates = llm_client.generate_candidates(
-            question=question,
-            context=context,
-            n=n,
-            temperatures=temperatures,
-            max_tokens=max_tokens,
-        )
+
+        # Можно переключать между sync и async реализацией
+        try:
+            candidates = llm_client.generate_candidates(
+                question=question,
+                context=context,
+                n=n,
+                temperatures=temperatures,
+                max_tokens=max_tokens,
+            )
+        except Exception as e:
+            print(f"[WARN] Ошибка в build_generator_node: {e}")
+            candidates = ["Недостаточно данных в базе знаний для точного ответа."]
+
         out = dict(state)
         out[out_key] = candidates
         return out
@@ -294,16 +276,21 @@ def build_generator_node(
 # ===================== Локальный тест ===================== #
 
 if __name__ == "__main__":
-    # Пример локального прогона. Ожидается, что .env уже экспортирован в окружение:
-    # BASE_URL, LLM_API_KEY, LLM_MODEL
+    import asyncio
+
     client = LLMClient()
-    demo_ctx = [
-        {
-            "chunk_title": "Купон по облигации — периодичность",
-            "text": "Купон — процентные выплаты держателю облигации. Может выплачиваться 1 или несколько раз в год. "
-                    "День выплаты и периодичность определяются условиями эмиссии; деньги поступают на брокерский счёт.",
-        }
-    ]
+    demo_ctx = [{
+        "chunk_title": "Купон по облигации — периодичность",
+        "text": "Купон — процентные выплаты держателю облигации. "
+                "Может выплачиваться 1 или несколько раз в год. "
+                "День выплаты и периодичность определяются условиями эмиссии; "
+                "деньги поступают на брокерский счёт."
+    }]
     question = "Как часто выплачивается купон по облигации?"
-    cands = client.generate_candidates(question, demo_ctx, n=3)
-    print("\n".join(f"[{i+1}] {c}" for i, c in enumerate(cands)))
+
+    async def demo():
+        answers = await client.async_generate_candidates(question, demo_ctx, n=3)
+        for i, a in enumerate(answers, 1):
+            print(f"[{i}] {a}\n")
+
+    asyncio.run(demo())
